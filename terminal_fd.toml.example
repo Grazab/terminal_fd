@@ -1,0 +1,34 @@
+# Terminal_FD configuration.
+# Copy to one of:
+#   ~/.config/terminal_fd/config.toml
+#   ~/.terminal_fd.toml
+#   ./terminal_fd.toml          (project-local)
+# CLI flags and environment variables override these values.
+
+# "auto"   = try Ollama if reachable, else fall back to a hosted provider
+# "ollama" = force the local model
+# "openai" = force a hosted OpenAI-compatible provider
+backend = "auto"
+
+# Hosted provider preset when falling back to the cloud. One of:
+# gemini | groq | openrouter | github | openai | "auto"
+provider = "auto"
+
+# --- local model (Ollama) ------------------------------------------------
+ollama_host = "http://localhost:11434"
+ollama_model = "qwen2.5:3b"   # ~2GB, runs on modest laptops
+
+# --- hosted model --------------------------------------------------------
+# Leave empty to use the provider preset defaults.
+model = ""
+base_url = ""
+# Prefer setting the key via environment instead of committing it here:
+#   GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY / OPENAI_API_KEY / TERMINAL_FD_API_KEY
+api_key = ""
+
+# --- behaviour -----------------------------------------------------------
+auto_safe = true    # run read-only commands without asking
+max_steps = 8       # max AI round-trips per request (safety cap)
+timeout = 120       # per-command timeout, seconds
+color = true
+verbose = false     # false = hide raw command output (friendlier for beginners)
