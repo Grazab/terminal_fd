@@ -83,6 +83,14 @@ class UI:
     def info(self, text: str) -> None:
         self.line(self.dim(text))
 
+    def clear(self) -> None:
+        """Clear the screen (and scrollback, if the terminal supports it)."""
+        if self.stream.isatty():
+            self.stream.write("\033[2J\033[3J\033[H")
+            self.stream.flush()
+        else:
+            self.line("")
+
     def warn(self, text: str) -> None:
         self.line(self.yellow(text))
 

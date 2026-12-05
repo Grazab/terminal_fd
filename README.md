@@ -94,10 +94,13 @@ Really destructive commands are stricter, and obviously dangerous ones
 python3 -m terminal_fd "show disk usage by folder"   # one-off, then exit
 python3 -m terminal_fd --dry-run "delete .tmp files" # plan only, changes nothing
 python3 -m terminal_fd --yes "..."                   # don't ask about 'needs OK' actions
+python3 -m terminal_fd --no-browser                  # don't auto-open a browser during setup
 ```
 
-Inside the chat: `/help`, `/setup`, `/cd <folder>`, `/pwd`, `/history`,
-`/verbose on|off`, `/reset`, `/exit`.
+Inside the chat: `/help`, `/commands` (the full list), `/setup`, `/settings`,
+`/models`, `/cd <folder>`, `/pwd`, `/ls`, `/open [folder]`, `/clear`,
+`/careful on|off`, `/doctor`, `/save`, `/stop`, `/history`, `/verbose on|off`,
+`/reset`, `/exit`.
 
 To get a `Terminal_FD` command anywhere: `pip install -e .`
 

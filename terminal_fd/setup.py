@@ -47,21 +47,46 @@ def _ask(prompt: str) -> str:
         return ""
 
 
+# Ways to read the clipboard, tried in order (Wayland, X11, KDE, macOS).
+_CLIPBOARD_COMMANDS = (
+    ["wl-paste", "--type", "text", "--no-newline"],
+    ["wl-paste", "--no-newline"],
+    ["xclip", "-selection", "clipboard", "-o"],
+    ["xsel", "--clipboard", "--output"],
+    ["kdialog", "--getclipboard"],
+    ["qdbus6", "org.kde.klipper", "/klipper", "getClipboardContents"],
+    ["qdbus", "org.kde.klipper", "/klipper", "getClipboardContents"],
+    ["pbpaste"],
+)
+
+
+def _clipboard_available() -> bool:
+    """True if any known clipboard tool is installed."""
+    return bool(clipboard_tool())
+
+
+def clipboard_tool() -> str:
+    """Name of the first available clipboard tool, or "" if none."""
+    for command in _CLIPBOARD_COMMANDS:
+        if shutil.which(command[0]):
+            return command[0]
+    return ""
+
+
 def _read_clipboard() -> str:
-    """Best-effort read of the system clipboard (Wayland or X11)."""
-    commands = (
-        ["wl-paste", "--no-newline"],
-        ["xclip", "-selection", "clipboard", "-o"],
-        ["xsel", "--clipboard", "--output"],
-        ["pbpaste"],
-    )
-    for command in commands:
+    """Best-effort read of the system clipboard (Wayland, X11, KDE, macOS)."""
+    for command in _CLIPBOARD_COMMANDS:
+        if not shutil.which(command[0]):
+            continue
         try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=3)
         except (OSError, subprocess.SubprocessError):
             continue
         if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip()
+            # Strip NULs / stray control chars some non-text items carry.
+            text = result.stdout.replace("\x00", "").strip()
+            if text:
+                return text
     return ""
 
 
@@ -163,15 +188,19 @@ def setup_online(cfg: Config, ui, provider: str) -> bool:
     ui.line("")
     ui.line(f"To use {label}, you need a free key. It takes about a minute.")
     if url:
-        ui.line("I'll open the page in your browser now:")
+        ui.line("Here is the page to get one:")
         ui.line(f"   {url}")
-        opened = False
-        try:
-            opened = webbrowser.open(url)
-        except Exception:
+        if getattr(cfg, "no_browser", False):
+            ui.line("Open that link in your browser when you're ready.")
+        else:
+            ui.line("I'll try to open it in your browser now.")
             opened = False
-        if not opened:
-            ui.info("(If nothing opened, copy that link into your browser.)")
+            try:
+                opened = webbrowser.open(url)
+            except Exception:
+                opened = False
+            if not opened:
+                ui.info("(If nothing opened, just copy that link into your browser.)")
         ui.line("Sign in, create an API key, and copy it.")
 
     key = _grab_key(ui, provider)
@@ -205,6 +234,12 @@ def setup_online(cfg: Config, ui, provider: str) -> bool:
 def _grab_key(ui, provider: str) -> str:
     """Get the key with as little typing as possible: clipboard first."""
     prefixes = KEY_PREFIXES.get(provider, ())
+
+    if not _clipboard_available():
+        ui.info("(Heads up: I can't read your clipboard on this computer, so please "
+                "paste the key by hand. Installing 'wl-clipboard' (Wayland) or "
+                "'xclip' (X11) would let me grab it automatically next time.)")
+
     clipboard = _read_clipboard()
 
     def clip_ok(value: str) -> bool:

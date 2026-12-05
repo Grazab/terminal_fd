@@ -166,6 +166,10 @@ class OpenAICompatBackend:
                    "unsupported model", "404", "400")
         return any(m in text for m in markers)
 
+    def list_models(self) -> list[str]:
+        """Public: the models this provider currently offers."""
+        return self._list_models()
+
     def _list_models(self) -> list[str]:
         if self._models_cache is not None:
             return self._models_cache

@@ -2,14 +2,48 @@
 from __future__ import annotations
 
 import argparse
+import os
+import platform
+import shutil
+import subprocess
 import sys
+from datetime import datetime
 
 from . import __version__, safety, userenv
-from .config import PROVIDERS, Config, load_config
-from .providers import BackendError, get_backend
+from .config import PROVIDERS, Config, load_config, save_config
+from .providers import (
+    BackendError,
+    check_api_key,
+    get_backend,
+    ollama_models,
+    ollama_reachable,
+)
 from .session import Session
-from .setup import run_setup, setup_local, setup_online
+from .setup import clipboard_tool, run_setup, setup_local, setup_online
 from .ui import UI
+
+# Single source of truth for the slash commands: (usage, description).
+SLASH_COMMANDS = [
+    ("/help", "show a short welcome and examples"),
+    ("/commands", "list every command and what it does"),
+    ("/setup", "choose which \"brain\" Terminal_FD uses"),
+    ("/settings", "show your brain, folder, and current options"),
+    ("/models", "show available AI models and pick one"),
+    ("/model [name]", "show or set the AI model by name"),
+    ("/cd <folder>", "change folder (you can say \"desktop\" or \"documents\")"),
+    ("/pwd", "show which folder you are in"),
+    ("/ls", "list what's in the current folder"),
+    ("/open [folder]", "open a folder in your file manager"),
+    ("/clear", "clear the screen"),
+    ("/careful on|off", "ask before doing anything, even just looking"),
+    ("/doctor", "check that everything is set up correctly"),
+    ("/save", "save this conversation to a text file"),
+    ("/stop", "how to stop a task that's running"),
+    ("/history", "list what you have asked so far"),
+    ("/verbose on|off", "show or hide the technical output"),
+    ("/reset", "forget the conversation so far"),
+    ("/exit", "leave Terminal_FD"),
+]
 
 HELP = """\
 Just type what you want in normal words, for example:
@@ -18,16 +52,27 @@ Just type what you want in normal words, for example:
   find my biggest files
   switch to Gemini
 
-You can also use these shortcuts:
-  /setup           choose which "brain" Terminal_FD uses
-  /cd <folder>     change folder (you can say "desktop" or "documents")
-  /pwd             show which folder you are in
-  /history         list what you have asked so far
-  /verbose on|off  show or hide the technical output
-  /reset           forget the conversation so far
-  /help            show this text
-  /exit            leave Terminal_FD
+Type /commands to see the full list of commands you can use.
+A few handy ones:
+  /settings  show your brain, folder, and options
+  /cd        change folder       /ls    list the files here
+  /open      open a folder       /doctor  check your setup
+  /exit      leave Terminal_FD
 """
+
+
+def _commands_text() -> str:
+    width = max(len(usage) for usage, _ in SLASH_COMMANDS)
+    lines = ["Commands you can type (each starts with a slash):"]
+    for usage, description in SLASH_COMMANDS:
+        lines.append(f"  {usage:<{width}}  {description}")
+    lines += [
+        "",
+        "And remember: you don't have to memorise these. You can just say what",
+        "you want in plain English, like \"make a folder called Notes\" or",
+        "\"switch to the local model\".",
+    ]
+    return "\n".join(lines)
 
 # Words that suggest the user wants to change which model is used.
 _CHANGE_WORDS = (
@@ -103,9 +148,11 @@ def make_confirm(cfg: Config, ui: UI):
                         + ", and it can't be undone. Are you sure?")
             else:
                 ui.line("   I'd like to " + ui.yellow(action) + ". Is that okay?")
-            answer = input(ui.dim("   y = yes, Enter = no: ")).strip().lower()
+            answer = input(ui.dim("   y = yes, Enter = no, or type 'stop' to cancel: ")).strip().lower()
         except (EOFError, KeyboardInterrupt):
             ui.line("")
+            return "abort"
+        if answer in ("stop", "abort", "cancel"):
             return "abort"
         return "run" if answer in ("y", "yes") else "skip"
 
@@ -156,9 +203,27 @@ def _handle_slash(command: str, session: Session, ui: UI) -> bool:
         return False
     if name == "/help":
         ui.line(HELP)
+    elif name in ("/commands", "/cmds"):
+        ui.line(_commands_text())
     elif name == "/setup":
         if _apply_intent("wizard", session.cfg, ui):
             _reload_backend(session, session.cfg, ui)
+    elif name == "/settings":
+        _show_settings(session, ui)
+    elif name == "/models":
+        _cmd_models(session, ui)
+    elif name == "/doctor":
+        _cmd_doctor(session, ui)
+    elif name == "/careful":
+        _cmd_careful(arg, session, ui)
+    elif name == "/save":
+        _cmd_save(session, ui)
+    elif name == "/stop":
+        _cmd_stop(session, ui)
+    elif name == "/open":
+        _cmd_open(arg, session, ui)
+    elif name in ("/ls", "/dir"):
+        _cmd_ls(session, ui)
     elif name == "/reset":
         session.reset()
         ui.info("Okay, I've forgotten our conversation so far.")
@@ -171,6 +236,8 @@ def _handle_slash(command: str, session: Session, ui: UI) -> bool:
             ui.info(f"You are now in: {session.executor.cwd}")
     elif name == "/pwd":
         ui.line(f"You are in: {session.executor.cwd}")
+    elif name in ("/clear", "/cls"):
+        ui.clear()
     elif name == "/history":
         if not session.history:
             ui.info("(nothing yet)")
@@ -191,6 +258,215 @@ def _handle_slash(command: str, session: Session, ui: UI) -> bool:
     else:
         ui.error(f"I don't know '{name}'. Try /help.")
     return True
+
+
+_MODEL_BLOCK_WORDS = ("embedding", "embed", "aqa", "imagen", "image", "tts",
+                      "audio", "whisper", "moderation", "rerank", "guard", "orpheus")
+
+
+def _cmd_models(session: Session, ui: UI) -> None:
+    backend = session.backend
+    if backend is None:
+        ui.warn("I'm not connected to a brain yet. Say /setup to choose one.")
+        return
+    name = getattr(backend, "name", "")
+    if name == "ollama":
+        ui.info("Looking at the models on this computer...")
+        models = ollama_models(getattr(backend, "host", ""))
+    elif hasattr(backend, "list_models"):
+        ui.info("Asking the provider which models are available...")
+        models = backend.list_models()
+    else:
+        models = []
+    models = [m for m in models if not any(b in m.lower() for b in _MODEL_BLOCK_WORDS)]
+    models = sorted(dict.fromkeys(models))
+    if not models:
+        ui.warn("I couldn't get a list of models. You can still pick one with:  /model <name>")
+        return
+    current = getattr(backend, "model", "")
+    shown = models[:30]
+    ui.line(ui.bold("Available models:"))
+    for i, model in enumerate(shown, 1):
+        marker = "   <- using this now" if model == current else ""
+        ui.line(f"  {i:>2}. {model}{marker}")
+    if len(models) > len(shown):
+        ui.info(f"  (and {len(models) - len(shown)} more)")
+    ui.line("")
+    try:
+        choice = input(ui.cyan("Type a number to switch, or press Enter to keep the current one: ")).strip()
+    except (EOFError, KeyboardInterrupt):
+        ui.line("")
+        return
+    if not choice:
+        return
+    try:
+        chosen = shown[int(choice) - 1]
+    except (ValueError, IndexError):
+        ui.error("That wasn't one of the numbers, so nothing changed.")
+        return
+    if hasattr(backend, "model"):
+        backend.model = chosen
+    session.cfg.model = chosen
+    session.cfg.ollama_model = chosen
+    try:
+        save_config(session.cfg)
+    except OSError:
+        pass
+    ui.ok(f"Now using: {chosen}")
+
+
+def _cmd_doctor(session: Session, ui: UI) -> None:
+    ui.line(ui.bold("Checking your setup..."))
+    problems = 0
+
+    def report(ok: bool, text: str) -> None:
+        nonlocal problems
+        if ok:
+            ui.line("  [ok] " + text)
+        else:
+            problems += 1
+            ui.warn("  [!]  " + text)
+
+    backend = session.backend
+    if backend is None:
+        report(False, "No brain chosen yet - say /setup")
+    else:
+        report(True, f"Brain: {describe_backend(backend)}")
+
+    name = getattr(backend, "name", "")
+    if name == "openai":
+        try:
+            good, reason = check_api_key(backend.base_url, backend.api_key, timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            good, reason = False, str(exc)
+        report(good, "Your key works" if good else f"Key problem: {reason} - say /setup")
+    elif name == "ollama":
+        running = ollama_reachable(getattr(backend, "host", ""))
+        report(running, "Local model (Ollama) is running" if running
+               else "Ollama isn't running - open the Ollama app")
+
+    tool = clipboard_tool()
+    report(bool(tool), f"Clipboard: {tool}" if tool
+           else "No clipboard tool - install wl-clipboard (Wayland) or xclip (X11)")
+
+    missing = [label for label, path in session.locations.items() if not os.path.isdir(path)]
+    report(not missing, "Your personal folders look fine" if not missing
+           else f"Missing folders: {', '.join(missing[:4])}")
+
+    loaded = getattr(session.cfg, "_loaded_from", None)
+    report(bool(loaded), f"Settings saved in {loaded}" if loaded
+           else "No settings file yet - say /setup")
+
+    report(True, f"Python {platform.python_version()}")
+
+    ui.line("")
+    if problems == 0:
+        ui.ok("All good! Everything looks set up.")
+    else:
+        ui.warn(f"{problems} thing(s) to look at (marked [!] above).")
+
+
+def _cmd_careful(arg: str, session: Session, ui: UI) -> None:
+    cfg = session.cfg
+    value = arg.strip().lower()
+    if value in ("on", "1", "true", "yes"):
+        cfg.auto_safe = False
+        cfg.approve_caution = False
+        cfg.approve_all = False
+        ui.ok("Careful mode is ON - I'll ask before doing anything at all.")
+    elif value in ("off", "0", "false", "no"):
+        cfg.auto_safe = True
+        cfg.approve_caution = False
+        cfg.approve_all = False
+        ui.info("Careful mode is off - I'll run safe, read-only things without asking.")
+    else:
+        state = "on" if not cfg.auto_safe else "off"
+        ui.line(f"Careful mode is {state}. Turn it with:  /careful on   or   /careful off")
+
+
+def _cmd_save(session: Session, ui: UI) -> None:
+    if not session.history:
+        ui.info("We haven't done anything yet, so there's nothing to save.")
+        return
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = os.path.join(str(userenv.home()), f"Terminal_FD-chat-{stamp}.txt")
+    lines: list[str] = []
+    for i, rec in enumerate(session.history, 1):
+        lines.append(f"{i}. You asked: {rec['request']}")
+        for cmd in rec.get("commands", []):
+            lines.append(f"     - ran: {cmd['command']}  [{cmd.get('risk', '')}]")
+        if rec.get("reply"):
+            lines.append(f"   I said: {rec['reply']}")
+        lines.append("")
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines))
+    except OSError as exc:
+        ui.error(f"I couldn't save the file: {exc}")
+        return
+    ui.ok(f"Saved our conversation to: {path}")
+
+
+def _cmd_stop(session: Session, ui: UI) -> None:
+    ui.info("Nothing is running right now, so there's nothing to stop.")
+    ui.info("While I'm working, press Ctrl-C to stop me - or type 'stop' "
+            "at any question I ask.")
+
+
+def _cmd_open(arg: str, session: Session, ui: UI) -> None:
+    target = arg.strip()
+    if target:
+        resolved = userenv.resolve_friendly(target)
+        path = resolved or os.path.expanduser(target)
+        if not os.path.isabs(path):
+            path = os.path.join(session.executor.cwd, path)
+    else:
+        path = session.executor.cwd
+    path = os.path.normpath(path)
+    if not os.path.isdir(path):
+        ui.error(f"I couldn't find a folder at: {path}")
+        return
+    opener = shutil.which("xdg-open") or shutil.which("gio")
+    if not opener:
+        ui.warn(f"I can't open windows on this computer, but the folder is: {path}")
+        return
+    command = [opener, "open", path] if opener.endswith("gio") else [opener, path]
+    try:
+        subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        ui.error(f"I couldn't open it: {exc}")
+        return
+    ui.ok(f"Opened in your file manager: {path}")
+
+
+def _cmd_ls(session: Session, ui: UI) -> None:
+    ui.line(ui.dim(f"Things in: {session.executor.cwd}"))
+    result = session.executor.run("ls -lh --group-directories-first")
+    if result.failed:
+        result = session.executor.run("ls -lh")
+    if not result.stdout.strip():
+        ui.info("  (this folder looks empty)")
+        return
+    ui.command_output(result, verbose=True)
+
+
+def _show_settings(session: Session, ui: UI) -> None:
+    cfg = session.cfg
+    ui.line(ui.bold("Your current settings"))
+    ui.line(f"  Brain:              {describe_backend(session.backend)}")
+    ui.line(f"  Folder you're in:   {session.executor.cwd}")
+    ui.line(f"  Home folder:        {userenv.home()}")
+    ui.line(f"  Auto-run safe:      {'on' if cfg.auto_safe else 'off'}")
+    ui.line(f"  Show raw output:    {'on' if cfg.verbose else 'off'}")
+    if getattr(cfg, "approve_all", False):
+        ui.line("  Ask before changes: never - be careful!")
+    elif getattr(cfg, "approve_caution", False):
+        ui.line("  Ask before changes: only really risky ones")
+    else:
+        ui.line("  Ask before changes: yes, whenever files could change")
+    loaded = getattr(cfg, "_loaded_from", None)
+    if loaded:
+        ui.line(f"  Settings saved in:  {loaded}")
 
 
 def build_session(cfg: Config) -> tuple[Session, UI]:
@@ -215,6 +491,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--yolo", dest="approve_all", action="store_true",
                         help="don't ask about ANY command (careful!)")
     parser.add_argument("--dry-run", action="store_true", help="plan only; never actually run")
+    parser.add_argument("--no-browser", dest="no_browser", action="store_true",
+                        help="don't open a browser during setup")
     parser.add_argument("--no-color", action="store_true", help="disable colour")
     parser.add_argument("--demo", action="store_true", help="offline canned brain (for testing)")
     parser.add_argument("--version", action="version", version=f"Terminal_FD {__version__}")
@@ -230,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
         "dry_run": args.dry_run,
         "color": False if args.no_color else None,
         "demo": args.demo,
+        "no_browser": args.no_browser or None,
     }
     cfg = load_config(args.config, overrides)
 

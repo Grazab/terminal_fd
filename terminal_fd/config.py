@@ -73,6 +73,7 @@ class Config:
     approve_all: bool = False
     dry_run: bool = False
     demo: bool = False
+    no_browser: bool = False
 
 
 def _candidate_paths(explicit: str | None) -> list[Path]:
