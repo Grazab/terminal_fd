@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -75,42 +76,76 @@ def _commands_text() -> str:
     return "\n".join(lines)
 
 # Words that suggest the user wants to change which model is used.
-_CHANGE_WORDS = (
-    "switch", "change", "choose", "pick", "select", "use", "set up", "setup",
+# We match WHOLE WORDS only (see _words), so that "ai" does NOT match inside
+# "JetBrains", and "change" in "change the config file" does not switch brains.
+_CHANGE_WORDS = {
+    "switch", "change", "choose", "pick", "select", "use", "setup",
     "connect", "login", "want", "different", "another", "prefer",
-)
-_MODEL_WORDS = ("model", "brain", "ai", "provider", "api key", "api")
-_STRONG_PROVIDERS = {
-    "gemini": ("gemini", "google"),
-    "groq": ("groq",),
-    "openrouter": ("openrouter", "open router"),
-    "openai": ("openai", "chatgpt"),
-    "github": ("github models",),
-    "ollama": ("ollama",),
 }
-_WEAK_LOCAL = ("local", "offline", "on this computer", "on my computer",
-               "this computer", "this laptop", "on the computer")
+_MODEL_WORDS = {"model", "brain", "ai", "provider", "api"}
+_LOCAL_WORDS = {"local", "offline"}
+# Provider name (as a whole word) -> canonical name.
+_PROVIDER_WORDS = {
+    "gemini": "gemini", "google": "gemini",
+    "groq": "groq",
+    "openrouter": "openrouter", "openai": "openai", "chatgpt": "openai",
+    "ollama": "local",
+}
+# Multi-word phrases that also name a provider.
+_PHRASES = {"open router": "openrouter", "github models": "github"}
+
+_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def _words(text: str) -> set[str]:
+    """The lowercase whole-word tokens in a piece of text."""
+    return set(_WORD_RE.findall(text.lower()))
 
 
 def detect_intent(text: str) -> str | None:
-    """Return a provider name, "local", "wizard", or None for a normal request."""
+    """Return a provider name, "local", "wizard", or None for a normal request.
+
+    This runs on EVERY line BEFORE the AI sees it, so it must never be
+    trigger-happy. We only switch brains when the person clearly asks to
+    (a switch word AND a model/provider word), or names a provider by itself.
+    """
     t = text.lower().strip()
     if not t:
         return None
     if t in ("setup", "set up", "setup wizard", "settings"):
         return "wizard"
 
-    for name, words in _STRONG_PROVIDERS.items():
-        if any(w in t for w in words):
-            return "local" if name == "ollama" else name
+    words = _words(t)
 
-    change = any(w in t for w in _CHANGE_WORDS)
-    model_word = any(w in t for w in _MODEL_WORDS)
-    if any(w in t for w in _WEAK_LOCAL) and change and model_word:
+    # Which provider (if any) was named?
+    provider = None
+    for word, name in _PROVIDER_WORDS.items():
+        if word in words:
+            provider = name
+            break
+    if provider is None:
+        for phrase, name in _PHRASES.items():
+            if phrase in t:
+                provider = name
+                break
+
+    change = bool(words & _CHANGE_WORDS) or any(p in t for p in ("set up", "log in"))
+    model_word = bool(words & _MODEL_WORDS) or "api key" in t
+    local_hit = bool(words & _LOCAL_WORDS) or any(
+        p in t for p in ("on this computer", "on my computer", "this computer", "this laptop")
+    )
+
+    if provider is not None:
+        # "use gemini", "switch to groq", or just "gemini" on its own.
+        if change or len(words) == 1:
+            return provider
+        return None
+
+    if local_hit and change and model_word:
         return "local"
     if change and model_word:
         return "wizard"
-    if change and any(w in t for w in ("online", "offline")):
+    if change and ("online" in words or "offline" in words):
         return "wizard"
     return None
 
