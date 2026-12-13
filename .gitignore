@@ -24,3 +24,6 @@ aish.toml
 .idea/
 .DS_Store
 *.swp
+
+# Local review artifacts - kept in a separate PRIVATE repo
+review_material/
