@@ -122,6 +122,9 @@ To get a `Terminal_FD` command anywhere: `pip install -e .`
 
 ## Layout
 
+> **New to the code?** See [`ARCHITECTURE.md`](ARCHITECTURE.md) — a full,
+> beginner-friendly map of every file and where to change things.
+
 ```
 terminal_fd/
   config.py     settings file + provider presets + saving + old-config migration
