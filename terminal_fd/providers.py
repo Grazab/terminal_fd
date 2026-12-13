@@ -9,7 +9,7 @@ import re
 import urllib.error
 import urllib.request
 
-from .config import Config, resolve_openai
+from .config import PROVIDERS, Config, resolve_openai
 
 
 class BackendError(RuntimeError):
@@ -55,6 +55,16 @@ def _raise_http_error(code: int, detail: str, url: str) -> None:
     raise BackendError(f"{message} [{detail[:300]}]")
 
 
+def _decode_json(raw: str) -> dict:
+    """Parse JSON, turning any decode failure into a friendly BackendError."""
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BackendError(
+            "the provider sent a reply I couldn't read. Please try again."
+        ) from exc
+
+
 def _post_json(url: str, payload: dict, headers: dict | None, timeout: int) -> dict:
     body = json.dumps(payload).encode("utf-8")
     req_headers = _base_headers()
@@ -62,12 +72,13 @@ def _post_json(url: str, payload: dict, headers: dict | None, timeout: int) -> d
     req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:500]
         _raise_http_error(exc.code, detail, url)
     except urllib.error.URLError as exc:
         raise BackendError(f"cannot reach {url}: {exc.reason}") from exc
+    return _decode_json(raw)
 
 
 def _get_json(url: str, headers: dict | None, timeout: int) -> dict:
@@ -76,7 +87,8 @@ def _get_json(url: str, headers: dict | None, timeout: int) -> dict:
     req_headers.update(headers or {})
     req = urllib.request.Request(url, headers=req_headers, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = resp.read().decode("utf-8", "replace")
+    return _decode_json(raw)
 
 
 def check_api_key(base_url: str, api_key: str, timeout: int = 15) -> tuple[bool, str]:
@@ -92,8 +104,9 @@ def check_api_key(base_url: str, api_key: str, timeout: int = 15) -> tuple[bool,
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:200]
         return False, _http_error_message(exc.code, detail, base_url)
-    except Exception as exc:  # network hiccup, DNS, timeout, ...
-        return False, f"I couldn't check it online right now ({exc})"
+    except Exception:  # network hiccup, DNS, timeout, ...
+        return False, ("I couldn't check that key right now - please check your "
+                       "internet connection and try again.")
 
 
 def ollama_reachable(host: str, timeout: float = 2.0) -> bool:
@@ -177,8 +190,9 @@ class OpenAICompatBackend:
         try:
             data = _get_json(self.base_url + "/models", self._headers(), self.timeout)
         except Exception:
-            self._models_cache = ids
-            return ids
+            # Don't cache a transient failure, or model auto-switch can never
+            # recover within this process (review 1.0, B8).
+            return []
         entries = data.get("data") or data.get("models") or []
         for entry in entries:
             if isinstance(entry, dict):
@@ -303,6 +317,12 @@ class DemoBackend:
 def get_backend(cfg: Config):
     if cfg.demo:
         return DemoBackend()
+
+    if cfg.provider not in ("", "auto") and cfg.provider not in PROVIDERS and not cfg.base_url:
+        raise BackendError(
+            f"unknown provider '{cfg.provider}'. Choose one of: "
+            + ", ".join(sorted(PROVIDERS)) + "."
+        )
 
     if cfg.backend == "ollama":
         if not ollama_reachable(cfg.ollama_host):

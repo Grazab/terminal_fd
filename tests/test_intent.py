@@ -37,6 +37,15 @@ CASES = [
 ]
 
 
+def test_intent_cases() -> None:
+    wrong = []
+    for text, expected in CASES:
+        got = detect_intent(text)
+        if got != expected:
+            wrong.append(f"{text!r}: expected {expected}, got {got}")
+    assert not wrong, "intent misdetections:\n  " + "\n  ".join(wrong)
+
+
 def main() -> int:
     failed = 0
     for text, expected in CASES:

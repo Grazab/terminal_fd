@@ -11,13 +11,15 @@ import platform
 import re
 
 from . import safety, userenv
-from .config import Config
+from .config import Config, save_config
 from .executor import Executor, RunResult
 from .prompts import FOLLOWUP_TEMPLATE, system_prompt
 from .providers import BackendError
 
 MAX_OUTPUT_CHARS = 4000
 MAX_CONTEXT_MESSAGES = 12
+MAX_RECENT = 20    # cap the "recently asked" list (E1)
+MAX_HISTORY = 100  # cap the session history (E1)
 
 
 def extract_json(text: str) -> dict | None:
@@ -41,6 +43,11 @@ def extract_json(text: str) -> dict | None:
     return None
 
 
+def _as_text(value) -> str:
+    """Text for a value, treating None as '' (never the literal string 'None')."""
+    return "" if value is None else str(value)
+
+
 def parse_plan(text: str) -> dict:
     data = extract_json(text)
     if not isinstance(data, dict):
@@ -54,8 +61,7 @@ def parse_plan(text: str) -> dict:
             commands.append(
                 {
                     "command": str(item["command"]),
-                    "explanation": str(item.get("explanation", "")),
-                    "declared_risk": str(item.get("risk", "")),
+                    "explanation": _as_text(item.get("explanation")),
                 }
             )
     return {
@@ -77,10 +83,15 @@ def format_results(results: list[RunResult]) -> str:
         if r.skipped:
             blocks.append(f"[{i}] $ {r.command}\n(skipped by user)")
             continue
-        blocks.append(
-            f"[{i}] $ {r.command}\nexit: {r.exit_code}\n"
-            f"stdout:\n{_clip(r.stdout)}\nstderr:\n{_clip(r.stderr + r.error)}"
-        )
+        parts = [
+            f"[{i}] $ {r.command}",
+            f"exit: {r.exit_code}",
+            f"stdout:\n{_clip(r.stdout)}",
+            f"stderr:\n{_clip(r.stderr)}",
+        ]
+        if r.error:
+            parts.append(f"error:\n{_clip(r.error)}")
+        blocks.append("\n".join(parts))
     return "\n\n".join(blocks)
 
 
@@ -99,12 +110,38 @@ class Session:
 
     # -- conversation bookkeeping -------------------------------------------
     def _trim(self) -> None:
-        if len(self.conversation) <= MAX_CONTEXT_MESSAGES:
+        if len(self.conversation) > MAX_CONTEXT_MESSAGES:
+            trimmed = self.conversation[-MAX_CONTEXT_MESSAGES:]
+            while trimmed and trimmed[0]["role"] != "user":
+                trimmed.pop(0)
+            self.conversation = trimmed
+        if len(self.recent) > MAX_RECENT:
+            self.recent = self.recent[-MAX_RECENT:]
+        if len(self.history) > MAX_HISTORY:
+            self.history = self.history[-MAX_HISTORY:]
+
+    def _abandon_turn(self, start: int, text: str) -> None:
+        """Undo a failed request: drop partial messages and the failed 'recent' entry (E2)."""
+        del self.conversation[start:]
+        if self.recent and self.recent[-1] == text:
+            self.recent.pop()
+
+    def _remember_model(self) -> None:
+        """Persist the model we auto-switched to, so it doesn't re-switch next run."""
+        model = getattr(self.backend, "model", "")
+        if not model:
             return
-        trimmed = self.conversation[-MAX_CONTEXT_MESSAGES:]
-        while trimmed and trimmed[0]["role"] != "user":
-            trimmed.pop(0)
-        self.conversation = trimmed
+        if getattr(self.backend, "name", "") == "ollama":
+            changed = self.cfg.ollama_model != model
+            self.cfg.ollama_model = model
+        else:
+            changed = self.cfg.model != model
+            self.cfg.model = model
+        if changed:
+            try:
+                save_config(self.cfg)
+            except OSError:
+                pass
 
     def reset(self) -> None:
         self.conversation.clear()
@@ -120,6 +157,7 @@ class Session:
             )
             return
 
+        start = len(self.conversation)
         self.conversation.append({"role": "user", "content": text})
         self.recent.append(text)
         record = {"request": text, "commands": [], "reply": ""}
@@ -132,13 +170,19 @@ class Session:
                 raw = self.backend.chat(messages)
             except BackendError as exc:
                 self.ui.error(str(exc))
-                self.conversation.pop()
+                self._abandon_turn(start, text)
+                return
+            except Exception as exc:  # noqa: BLE001 - never crash the REPL
+                self.ui.error(f"Something went wrong talking to the AI "
+                              f"({type(exc).__name__}). Please try again.")
+                self._abandon_turn(start, text)
                 return
 
             note = getattr(self.backend, "note", None)
             if note:
                 self.ui.info("   " + note)
                 self.backend.note = None
+                self._remember_model()  # don't re-switch on the next run
 
             self.conversation.append({"role": "assistant", "content": raw})
             plan = parse_plan(raw)
@@ -155,6 +199,10 @@ class Session:
             # below shows what it's doing, and the real answer comes afterwards.
             self.ui.line("")
             results, declined = self._execute_plan(plan["commands"], record)
+            if self.cfg.dry_run:
+                # A practice run: show the plan once and stop (review 1.0, B7).
+                self.ui.info("(practice run - I didn't actually do anything)")
+                break
             if declined:
                 self.ui.info("Okay, I'll leave that as it is. "
                              "Just tell me if you'd like something else.")
@@ -194,6 +242,19 @@ class Session:
             self.ui.plan_item(index, command, item.get("explanation", ""), risk)
             record["commands"].append({"command": command, "risk": risk})
 
+            if risk == "blocked" and not self.cfg.allow_blocked:
+                self.ui.warn("   No - I won't do this one. It could destroy important "
+                             "parts of your computer, and it can't be undone.")
+                if reasons:
+                    self.ui.info("   (" + "; ".join(reasons) + ")")
+                results.append(RunResult(command=command, skipped=True))
+                declined = True
+                break
+            if risk == "blocked":
+                # Explicit, off-by-default override: treat it like a normal
+                # dangerous action (which still asks before running).
+                risk = "dangerous"
+
             decision = self.confirm(risk, command, reasons)
             if decision == "abort":
                 self.ui.warn("Okay, I stopped.")
@@ -204,7 +265,7 @@ class Session:
                 self.ui.skipped(command)
                 results.append(RunResult(command=command, skipped=True))
                 declined = True
-                continue
+                break
             if self.cfg.dry_run:
                 self.ui.info("   (practice run - I didn't actually do this)")
                 results.append(RunResult(command=command, skipped=True))

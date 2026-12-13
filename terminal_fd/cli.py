@@ -280,10 +280,17 @@ def _handle_slash(command: str, session: Session, ui: UI) -> bool:
             ui.line(f"  {i}. {rec['request']}")
     elif name == "/model":
         if arg:
-            session.cfg.model = arg
-            session.cfg.ollama_model = arg
+            backend_name = getattr(session.backend, "name", "")
+            if backend_name == "ollama":
+                session.cfg.ollama_model = arg
+            else:
+                session.cfg.model = arg
             if hasattr(session.backend, "model"):
                 session.backend.model = arg
+            try:
+                save_config(session.cfg)
+            except OSError:
+                pass
             ui.info(f"model set to {arg}")
         else:
             ui.line(f"Currently thinking with {describe_backend(session.backend)}.")
@@ -436,6 +443,7 @@ def _cmd_save(session: Session, ui: UI) -> None:
     try:
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines))
+        os.chmod(path, 0o600)  # the log can contain personal things (E4)
     except OSError as exc:
         ui.error(f"I couldn't save the file: {exc}")
         return
@@ -530,6 +538,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="don't open a browser during setup")
     parser.add_argument("--no-color", action="store_true", help="disable colour")
     parser.add_argument("--demo", action="store_true", help="offline canned brain (for testing)")
+    parser.add_argument("--allow-blocked", dest="allow_blocked", action="store_true",
+                        help="permit 'blocked' catastrophic commands (still asks first)")
     parser.add_argument("--version", action="version", version=f"Terminal_FD {__version__}")
     args = parser.parse_args(argv)
 
@@ -544,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         "color": False if args.no_color else None,
         "demo": args.demo,
         "no_browser": args.no_browser or None,
+        "allow_blocked": args.allow_blocked or None,
     }
     cfg = load_config(args.config, overrides)
 
@@ -562,11 +573,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if cfg.approve_all:
         ui.warn("!! Careful: with --yolo I will NOT ask before doing anything. !!")
+    if cfg.allow_blocked:
+        ui.warn("!! --allow-blocked is ON: even catastrophic commands can run (still asked first). !!")
 
     # one-off request
     if args.request:
-        _dispatch(" ".join(args.request), session, cfg, ui)
-        return 0
+        try:
+            _dispatch(" ".join(args.request), session, cfg, ui)
+        except Exception as exc:  # noqa: BLE001 - never crash; report plainly
+            ui.error(f"Something went wrong ({type(exc).__name__}).")
+            return 1
+        # E6: if there was still no backend, exit non-zero so scripts can tell.
+        return 0 if session.backend is not None else 2
 
     # interactive chat
     while True:
@@ -578,12 +596,17 @@ def main(argv: list[str] | None = None) -> int:
         if not line:
             continue
         if line.startswith("/"):
-            if not _handle_slash(line, session, ui):
-                break
+            try:
+                if not _handle_slash(line, session, ui):
+                    break
+            except Exception as exc:  # noqa: BLE001
+                ui.error(f"Something went wrong ({type(exc).__name__}).")
             continue
         try:
             _dispatch(line, session, cfg, ui)
         except KeyboardInterrupt:
             ui.warn("\n(stopped)")
+        except Exception as exc:  # noqa: BLE001 - keep the chat alive
+            ui.error(f"Something went wrong ({type(exc).__name__}). Let's keep going.")
     ui.info("bye!")
     return 0

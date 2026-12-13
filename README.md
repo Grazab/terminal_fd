@@ -77,8 +77,7 @@ Anything that isn't read-only gets a friendly, plain-language check first:
    y = yes, Enter = no:
 ```
 
-Really destructive commands are stricter, and obviously dangerous ones
-(`rm -rf /`, `dd of=/dev/sda`, `curl | sh`) are refused outright:
+Careful actions (things that can delete or overwrite) ask the same way:
 
 ```
   1. rm -rf /home/you/old-backups  [careful]
@@ -88,6 +87,22 @@ Really destructive commands are stricter, and obviously dangerous ones
    y = yes, Enter = no:
 ```
 
+A small set of truly catastrophic commands are **blocked outright** — they are
+never run and are never even offered:
+
+- deleting a system folder: `rm -rf /`, `rm -rf /*`, `rm -rf /etc`, `sudo rm ...`
+- writing raw data to a disk: `dd ... of=/dev/sda`, `> /dev/sda`
+- formatting a filesystem: `mkfs ...`
+- the fork bomb: `:(){ :|:& };:`
+- `chmod -R 777 /`
+
+Recoverable things stay in the "careful" tier and are asked about, not blocked —
+for example `rm -rf ~/Downloads`, `git reset --hard`, or `git clean -f`.
+
+`--yes` and `--yolo` mean "don't ask" — they **cannot** bypass a block. The only
+way to allow a blocked command is the explicit, off-by-default `--allow-blocked`
+flag (which still asks before running it).
+
 ## Useful extras (optional)
 
 ```bash
@@ -95,12 +110,13 @@ python3 -m terminal_fd "show disk usage by folder"   # one-off, then exit
 python3 -m terminal_fd --dry-run "delete .tmp files" # plan only, changes nothing
 python3 -m terminal_fd --yes "..."                   # don't ask about 'needs OK' actions
 python3 -m terminal_fd --no-browser                  # don't auto-open a browser during setup
+python3 -m terminal_fd --allow-blocked "..."         # permit even blocked commands (asks first; risky)
 ```
 
 Inside the chat: `/help`, `/commands` (the full list), `/setup`, `/settings`,
-`/models`, `/cd <folder>`, `/pwd`, `/ls`, `/open [folder]`, `/clear`,
-`/careful on|off`, `/doctor`, `/save`, `/stop`, `/history`, `/verbose on|off`,
-`/reset`, `/exit`.
+`/models`, `/model [name]`, `/cd <folder>`, `/pwd`, `/ls`, `/open [folder]`,
+`/clear`, `/careful on|off`, `/doctor`, `/save`, `/stop`, `/history`,
+`/verbose on|off`, `/reset`, `/exit`.
 
 To get a `Terminal_FD` command anywhere: `pip install -e .`
 
@@ -120,8 +136,15 @@ terminal_fd/
   cli.py        the chat loop + plain-English model switching
 ```
 
-Run the tests:
+Run the tests (development only):
 
 ```bash
+python3 -m pytest -q          # needs the dev extra: pip install -e ".[dev]"
+# or run one file directly, e.g.
 python3 tests/test_safety.py
 ```
+
+The suite covers the safety classifier (`test_safety.py`), the brain-switch
+detector (`test_intent.py`), the command executor (`test_executor.py`), the
+session loop (`test_session.py`), configuration (`test_config.py`), friendly
+folders (`test_userenv.py`), and the slash commands (`test_cli.py`).

@@ -8,7 +8,11 @@ version = "0.1.0"
 description = "Terminal_FD - a friendly AI shell you talk to in plain English."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = []          # standard library only
+dependencies = []          # the shipped package is standard library only
+
+[project.optional-dependencies]
+# Development-only tools. They are NOT needed to run Terminal_FD.
+dev = ["pytest>=7", "ruff>=0.6"]
 
 [project.scripts]
 Terminal_FD = "terminal_fd.cli:main"
@@ -16,3 +20,23 @@ terminal-fd = "terminal_fd.cli:main"
 
 [tool.setuptools]
 packages = ["terminal_fd"]
+
+# ---------------------------------------------------------------------------
+# pytest (development only)
+# ---------------------------------------------------------------------------
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"
+
+# ---------------------------------------------------------------------------
+# ruff (development only) — lint + formatting
+# ---------------------------------------------------------------------------
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+exclude = [".venv", "review_material", ".git"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "W"]
+ignore = ["E402"]   # tests import after adjusting sys.path on purpose

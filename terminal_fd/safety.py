@@ -1,13 +1,14 @@
 """Rule-based risk classification for shell commands.
 
 The model proposes commands, but *this module* decides how risky they are.
-The model's own risk label (if any) is only ever combined with, never
-trusted over, this classifier.
+The model's own risk label is ignored entirely - we never trust it.
 
 Risk levels:
     safe      -> read-only / harmless (auto-run when auto_safe is on)
     caution   -> modifies files or local state (ask y/N)
-    dangerous -> can destroy data or change the system (require "yes")
+    dangerous -> can destroy data or change the system (ask first)
+    blocked   -> truly catastrophic; refused outright, cannot be overridden
+                 by --yes/--yolo (only by an explicit --allow-blocked)
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import os
 import re
 import shlex
 
-RISK_ORDER = {"safe": 0, "caution": 1, "dangerous": 2}
+RISK_ORDER = {"safe": 0, "caution": 1, "dangerous": 2, "blocked": 3}
 
 SAFE_COMMANDS = {
     "ls", "dir", "vdir", "pwd", "cd", "cat", "tac", "nl", "wc", "head", "tail",
@@ -37,7 +38,7 @@ CAUTION_COMMANDS = {
     "gunzip", "bzip2", "xz", "rename", "rsync", "scp", "git", "pip", "pip3",
     "npm", "yarn", "pnpm", "cargo", "make", "cmake", "gcc", "g++", "clang",
     "python", "python3", "node", "ruby", "perl", "chmod", "chgrp", "umask",
-    "find", "xargs", "patch", "wget", "curl", "ssh", "screen", "tmux",
+    "xargs", "patch", "wget", "curl", "ssh", "screen", "tmux",
 }
 
 DANGEROUS_COMMANDS = {
@@ -69,20 +70,52 @@ _PREFIX_COMMANDS = {
 
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "fish", "eval"}
 
+# Interpreters that can also RUN code handed to them — either piped in, or via
+# a -c / -e flag (A3, A4). Detecting these matters for `curl | sh`-style tricks.
+INTERPRETERS = SHELLS | {"python", "python3", "node", "ruby", "perl", "php", "awk", "osascript"}
+
+# Redirection operators that WRITE to a target file or device (A1).
+# shlex splits `&>`/`>&`/`&&>` into single tokens, so they must be listed here.
+_WRITE_OPS = {">", ">>", ">&", "&>", "&>>", "&&>", "&&>>", ">|", "<>"}
+
+# Interpreter flags whose *next* argument is code to run (A3).
+_PAYLOAD_FLAGS = {"-c", "--command", "-e", "--eval"}
+
+# Markers that inline code actually RUNS something. A dangerous command name is
+# only treated as a real invocation when one of these is present, so a harmless
+# mention such as `print("rm")` is not escalated (A3 refinement, 1.0 follow-up).
+_EXEC_SINKS = (
+    "system(", "popen(", "subprocess", "child_process", "spawn(",
+    "exec(", "eval(", "check_output", "check_call",
+    "os.remove(", "os.unlink(", "os.rmdir(", "shutil.rmtree(",
+)
+
 SYSTEM_PREFIXES = (
     "/etc", "/usr", "/bin", "/sbin", "/boot", "/dev", "/sys", "/proc",
     "/var", "/lib", "/lib64", "/opt", "/root",
 )
 
-_DEADLY_PATTERNS = [
-    (re.compile(r"\brm\s+(-\w+\s+)*-\w*[rf]\w*\s+/\s*$"), "rm -rf /"),
-    (re.compile(r"\bdd\b.*\bof=/dev/[sh]d"), "dd writing to a disk device"),
-    (re.compile(r"\bmkfs(\.\w+)?\b"), "formatting a filesystem"),
-    (re.compile(r">\s*/dev/[sh]d"), "overwriting a disk device"),
+# A disk device such as /dev/sda, /dev/nvme0n1, /dev/mmcblk0 — but NOT /dev/null.
+_DEVICE = (
+    r"/dev/(?:sd[a-z]\d*|hd[a-z]\d*|vd[a-z]\d*"
+    r"|nvme\d+n\d+(?:p\d+)?|mmcblk\d+(?:p\d+)?"
+    r"|loop\d+|disk\d+|mapper/\S+)"
+)
+
+# Truly catastrophic patterns. These are REFUSED outright (risk = "blocked")
+# and cannot be run even with --yolo. Recoverable things like `git reset --hard`,
+# `git clean -f`, and `rm -rf ~/folder` stay "dangerous" (we ask first).
+_BLOCKED_PATTERNS = [
+    # rm -rf /   rm -rf /*   rm -rf on a system path (/etc, /usr, ...)
+    (re.compile(
+        r"\brm\b(?:\s+-{1,2}[A-Za-z][A-Za-z-]*)*\s+"
+        r"(?:/\*?|/(?:etc|usr|bin|sbin|boot|dev|sys|proc|var|lib|lib64|opt|root)(?:/\S*)?)\s*$"
+    ), "deleting a system folder"),
+    (re.compile(r"\bdd\b[^\n]*\bof=" + _DEVICE), "writing raw data to a disk"),
+    (re.compile(r"\bmkfs(?:\.\w+)?\b"), "formatting a filesystem"),
+    (re.compile(r">\s*" + _DEVICE), "overwriting a disk device"),
     (re.compile(r":\(\)\s*\{"), "fork bomb"),
-    (re.compile(r"\bchmod\s+-R\s+777\s+/\s*$"), "chmod 777 /"),
-    (re.compile(r"\bgit\s+reset\s+--hard\b"), "git reset --hard"),
-    (re.compile(r"\bgit\s+clean\s+-\w*f"), "git clean -f"),
+    (re.compile(r"\bchmod\s+-R\s+777\s+/\s*$"), "chmod -R 777 /"),
     (re.compile(r"\bsudo\s+rm\b"), "sudo rm"),
 ]
 
@@ -112,7 +145,7 @@ def _split_segments(command: str) -> tuple[list[list[str]], list[str]]:
 def _strip_prefixes(tokens: list[str]) -> list[str]:
     rest = list(tokens)
     while rest:
-        head = rest[0]
+        head = os.path.basename(rest[0])   # basename so /usr/bin/env counts as env (A2)
         if head in _PREFIX_COMMANDS:
             rest = rest[1:]
             # skip that command's flags/numeric args
@@ -130,22 +163,31 @@ def _is_system_path(path: str) -> bool:
     return any(p == pref or p.startswith(pref + "/") for pref in SYSTEM_PREFIXES)
 
 
+def _is_write_op(tok: str) -> bool:
+    """True for redirection operators that write to a target (A1)."""
+    return tok in _WRITE_OPS or bool(re.fullmatch(r"[0-9]+>>?", tok))
+
+
 def _redirection_risk(tokens: list[str]) -> tuple[str, list[str]]:
     risk, reasons = "safe", []
     for i, tok in enumerate(tokens):
-        if tok in (">", ">>") or re.fullmatch(r"[12]?>>?", tok):
-            target = tokens[i + 1] if i + 1 < len(tokens) else ""
-            if target in ("/dev/null", "/dev/stdout", "/dev/stderr"):
-                continue
-            if target.startswith("/dev/"):
-                risk = worse(risk, "dangerous")
-                reasons.append(f"writes to device {target}")
-            elif _is_system_path(target):
-                risk = worse(risk, "dangerous")
-                reasons.append(f"writes into system path {target}")
-            elif target:
-                risk = worse(risk, "caution")
-                reasons.append(f"writes to {target}")
+        if not _is_write_op(tok):
+            continue
+        target = tokens[i + 1] if i + 1 < len(tokens) else ""
+        # `2>&1` / `>&2` duplicate a file descriptor — not a file write.
+        if not target or target.startswith("&") or target.isdigit():
+            continue
+        if target in ("/dev/null", "/dev/stdout", "/dev/stderr"):
+            continue
+        if target.startswith("/dev/"):
+            risk = worse(risk, "dangerous")
+            reasons.append(f"writes to device {target}")
+        elif _is_system_path(target):
+            risk = worse(risk, "dangerous")
+            reasons.append(f"writes into system path {target}")
+        else:
+            risk = worse(risk, "caution")
+            reasons.append(f"writes to {target}")
     return risk, reasons
 
 
@@ -160,6 +202,34 @@ def _classify_git(args: list[str]) -> tuple[str, list[str]]:
     return "caution", ["git modifies the repository"]
 
 
+def _interpreter_payload(args: list[str]) -> str | None:
+    """If an interpreter runs inline code (-c/-e), return that code (A3)."""
+    for i, arg in enumerate(args):
+        if arg in _PAYLOAD_FLAGS and i + 1 < len(args):
+            return args[i + 1]
+    return None
+
+
+def _payload_risk(payload: str) -> str:
+    """Grade inline code handed to an interpreter (best effort, A3).
+
+    First treat it as a shell command. If that isn't clearly dangerous, look for
+    dangerous *program names* - but only when the code actually runs something
+    (an exec sink is present), so that `os.system("rm -rf /")` is still caught
+    while a bare mention like `print("rm")` is not over-escalated.
+    """
+    risk = classify(payload)["risk"]
+    if risk in ("dangerous", "blocked"):
+        return risk
+    low = payload.lower()
+    if not any(sink in low for sink in _EXEC_SINKS):
+        return risk
+    for word in re.findall(r"[A-Za-z0-9_.~/+-]+", payload):
+        if os.path.basename(word) in DANGEROUS_COMMANDS:
+            return "dangerous"
+    return risk
+
+
 def _segment_risk(seg: list[str], segments: list[list[str]], index: int) -> tuple[str, list[str]]:
     if not seg:
         return "safe", []
@@ -169,12 +239,32 @@ def _segment_risk(seg: list[str], segments: list[list[str]], index: int) -> tupl
     main = os.path.basename(tokens[0])
     args = tokens[1:]
 
+    # A6: a shell reading a script from a heredoc (`bash <<EOF ... EOF`).
+    if main in INTERPRETERS and "<<" in args:
+        if any(os.path.basename(t) in DANGEROUS_COMMANDS for t in args):
+            return "dangerous", [f"{main} runs a hidden script (heredoc)"]
+        return "caution", [f"{main} reads a script from the command (heredoc)"]
+
+    # A3: an interpreter asked to run inline code with -c / -e.
+    if main in INTERPRETERS:
+        payload = _interpreter_payload(args)
+        if payload is not None:
+            payload_risk = _payload_risk(payload)
+            if payload_risk in ("dangerous", "blocked"):
+                return payload_risk, [f"runs an embedded command via {main}"]
+
+    # A5: awk can escape into the shell (system(), print | "cmd").
+    if main == "awk":
+        joined = " ".join(args)
+        if "system(" in joined or "print |" in joined or "|&" in joined:
+            return "caution", ["awk can run shell commands"]
+
     # sudo/su/doas anywhere as the primary command is always dangerous
     if main in ("sudo", "su", "doas", "pkexec"):
         return "dangerous", [f"{main} elevates privileges"]
 
-    # piping into a shell is the "curl | sh" pattern
-    if index > 0 and main in SHELLS:
+    # A4: piping into ANY interpreter is the "curl | sh" pattern.
+    if index > 0 and main in INTERPRETERS:
         return "dangerous", [f"pipes into {main}"]
 
     if main == "git":
@@ -193,10 +283,6 @@ def _segment_risk(seg: list[str], segments: list[list[str]], index: int) -> tupl
             return "caution", ["find with -delete/-exec"]
         if main == "sed" and any(a == "-i" or a.startswith("-i") for a in args):
             return "caution", ["sed in-place edit"]
-        if main == "xargs":
-            return "caution", ["xargs runs a command per argument"]
-        if main in ("curl", "wget"):
-            return "caution", [f"{main} accesses the network"]
         return "safe", []
     if main in CAUTION_COMMANDS:
         return "caution", [f"{main} modifies files or state"]
@@ -243,9 +329,9 @@ def classify(command: str) -> dict:
 
     risk, reasons = "safe", []
 
-    for pattern, label in _DEADLY_PATTERNS:
+    for pattern, label in _BLOCKED_PATTERNS:
         if pattern.search(cmd):
-            return {"risk": "dangerous", "reasons": [f"blocked pattern: {label}"]}
+            return {"risk": "blocked", "reasons": [f"blocked: {label}"]}
 
     for sub in _extract_substitutions(cmd):
         sub_result = classify(sub)

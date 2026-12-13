@@ -16,14 +16,15 @@ _CODES = {
     "grey": "90",
 }
 
-_RISK_COLOR = {"safe": "green", "caution": "yellow", "dangerous": "red"}
-_RISK_LABEL = {"safe": "safe", "caution": "needs OK", "dangerous": "careful"}
+_RISK_COLOR = {"safe": "green", "caution": "yellow", "dangerous": "red", "blocked": "red"}
+_RISK_LABEL = {"safe": "safe", "caution": "needs OK", "dangerous": "careful", "blocked": "blocked"}
 
 
 class UI:
     def __init__(self, color: bool = True, stream=None):
         self.stream = stream or sys.stdout
-        self.color = color and self.stream.isatty()
+        isatty = getattr(self.stream, "isatty", None)  # E3: stream may lack isatty()
+        self.color = bool(color and isatty and isatty())
 
     def _c(self, name: str, text: str) -> str:
         if not self.color:
@@ -85,7 +86,8 @@ class UI:
 
     def clear(self) -> None:
         """Clear the screen (and scrollback, if the terminal supports it)."""
-        if self.stream.isatty():
+        isatty = getattr(self.stream, "isatty", None)
+        if isatty and isatty():
             self.stream.write("\033[2J\033[3J\033[H")
             self.stream.flush()
         else:

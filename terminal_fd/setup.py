@@ -107,7 +107,7 @@ def _switch_hint(ui) -> None:
     ui.line(ui.dim('   "use the local model"   "switch to Gemini"   "switch to OpenRouter"'))
 
 
-def run_setup(cfg: Config, ui, first_time: bool = False) -> bool:
+def run_setup(cfg: Config, ui) -> bool:
     """Show the menu and configure a backend. Returns True if configured."""
     ui.line("")
     ui.line(ui.bold("Let's choose how Terminal_FD should think."))

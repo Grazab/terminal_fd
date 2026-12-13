@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 from dataclasses import dataclass
 
@@ -22,7 +23,26 @@ _CD_THEN = re.compile(
     re.DOTALL,
 )
 _CD_ANY = re.compile(r"""^\s*cd(?:\s+--)?\s+(?P<rest>.+)$""", re.DOTALL)
-_EXPORT = re.compile(r"^\s*export\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)$")
+_EXPORT_HEAD = re.compile(r"^\s*export\s+(?P<rest>.+)$", re.DOTALL)
+
+
+def _parse_env_assignments(text: str) -> dict[str, str] | None:
+    """Parse 'A=1 B=2' (one or more shell assignments) into a dict, or None."""
+    try:
+        lex = shlex.shlex(text, posix=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        return None
+    result: dict[str, str] = {}
+    for token in tokens:
+        if "=" not in token:
+            return None
+        name, _, value = token.partition("=")
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return None
+        result[name] = value
+    return result or None
 
 
 def _split_chain(text: str) -> tuple[str, str]:
@@ -101,7 +121,7 @@ class Executor:
                     return self.run(remainder.strip())
                 return change
 
-        # bare `cd`
+        # `cd <one path>` (quoted or not)
         match = _CD_ONLY.match(command)
         if match:
             return self._change_dir(match.group("arg"), command)
@@ -114,11 +134,16 @@ class Executor:
                 return change
             return self.run(match.group("rest"))
 
-        # `export NAME=VALUE`
-        match = _EXPORT.match(command)
+        # `export NAME=VALUE` (one or more, possibly followed by `&& rest`)
+        match = _EXPORT_HEAD.match(command)
         if match:
-            self.extra_env[match.group("name")] = _unquote(match.group("value"))
-            return RunResult(command=command, exit_code=0, stdout="(exported)")
+            assignments, remainder = _split_chain(match.group("rest"))
+            parsed = _parse_env_assignments(assignments)
+            if parsed is not None:
+                self.extra_env.update(parsed)
+                if remainder.strip():
+                    return self.run(remainder.strip())
+                return RunResult(command=command, exit_code=0, stdout="(exported)")
 
         return self._run_shell(command)
 

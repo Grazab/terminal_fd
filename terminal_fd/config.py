@@ -31,13 +31,13 @@ PROVIDERS = {
     },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
-        "model": "meta-llama/llama-3.3-70b-instruct:free",
+        "model": "google/gemma-4-31b-it:free",
         "key_env": ("OPENROUTER_API_KEY", "TERMINAL_FD_API_KEY", "AISH_API_KEY"),
         "note": "rotating ':free' models",
     },
     "github": {
-        "base_url": "https://models.inference.ai.azure.com",
-        "model": "gpt-4o-mini",
+        "base_url": "https://models.github.ai/inference",
+        "model": "openai/gpt-4o-mini",
         "key_env": ("GITHUB_TOKEN", "TERMINAL_FD_API_KEY", "AISH_API_KEY"),
         "note": "free with a GitHub account",
     },
@@ -74,6 +74,7 @@ class Config:
     dry_run: bool = False
     demo: bool = False
     no_browser: bool = False
+    allow_blocked: bool = False  # explicit, off-by-default override for "blocked" commands
 
 
 def _candidate_paths(explicit: str | None) -> list[Path]:
@@ -145,11 +146,18 @@ def load_config(config_path: str | None = None, overrides: dict | None = None) -
     if cfg.ollama_host and not cfg.ollama_host.startswith(("http://", "https://")):
         cfg.ollama_host = "http://" + cfg.ollama_host
 
+    # E5: max_steps of 0 (or less) would stop before doing anything; keep >= 1.
+    if cfg.max_steps < 1:
+        cfg.max_steps = 1
+
     return cfg
 
 
 def resolve_openai(cfg: Config) -> tuple[str, str, str, str] | None:
     """Return (provider, base_url, model, api_key) or None if no key found."""
+    # An unknown provider name must NOT silently fall back to the auto order.
+    if cfg.provider not in ("", "auto") and cfg.provider not in PROVIDERS and not cfg.base_url:
+        return None
     if cfg.provider not in ("", "auto") and cfg.provider in PROVIDERS:
         preset = PROVIDERS[cfg.provider]
         key = cfg.api_key or _first_env(preset["key_env"])

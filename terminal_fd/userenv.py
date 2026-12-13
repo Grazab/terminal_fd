@@ -3,6 +3,10 @@
 Non-technical users think in terms of "my desktop", "my documents", etc.
 This module maps those words to real paths and makes sure the common
 folders exist, so requests like "make a folder on my desktop" just work.
+
+The real location is looked up once (via ``xdg-user-dir`` when available) and
+cached, so ``locations()``, ``resolve_friendly()`` and
+``ensure_common_folders()`` always agree (review 1.0, B2).
 """
 from __future__ import annotations
 
@@ -25,6 +29,8 @@ COMMON = (
 # Only these are auto-created on first run (the ones beginners reach for).
 _AUTO_CREATE = {"Desktop", "Documents", "Downloads", "Pictures"}
 
+_CACHE: dict[str, str] | None = None
+
 
 def home() -> Path:
     return Path.home()
@@ -46,21 +52,30 @@ def _xdg(xdg_name: str) -> str | None:
     return out
 
 
+def _resolved() -> dict[str, str]:
+    """The real path for each friendly folder, computed once and cached."""
+    global _CACHE
+    if _CACHE is None:
+        _CACHE = {
+            label: (_xdg(xdg_name) or str(home() / default))
+            for label, xdg_name, default in COMMON
+        }
+    return _CACHE
+
+
 def locations() -> dict[str, str]:
     """Return {friendly label: real path} for the user's personal folders."""
-    result: dict[str, str] = {}
-    for label, xdg_name, default in COMMON:
-        result[label] = _xdg(xdg_name) or str(home() / default)
-    return result
+    return dict(_resolved())
 
 
 def ensure_common_folders() -> list[str]:
     """Create the common personal folders if missing. Returns created paths."""
+    resolved = _resolved()
     created: list[str] = []
-    for label, _xdg_name, default in COMMON:
+    for label, _xdg_name, _default in COMMON:
         if label not in _AUTO_CREATE:
             continue
-        folder = home() / default
+        folder = Path(resolved[label])
         if not folder.exists():
             try:
                 folder.mkdir(parents=True, exist_ok=True)
@@ -78,7 +93,8 @@ def resolve_friendly(name: str) -> str | None:
             key = key[len(prefix):]
     if key in ("home", "home folder", "my files", "personal folder", "~"):
         return str(home())
-    for label, _xdg_name, default in COMMON:
+    resolved = _resolved()
+    for label, _xdg_name, _default in COMMON:
         if key == label.lower():
-            return str(home() / default)
+            return resolved[label]
     return None
